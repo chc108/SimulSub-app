@@ -27,34 +27,22 @@ def resample_poly(x, up, down):
 
 
 class AudioPreprocessor:
-    """串流音訊前處理：100Hz 高通濾波（削低頻 BGM 轟鳴）＋ 因果式 AGC（把小聲說話推到穩定音量）。
-    有狀態設計（保留濾波器延遲線與 RMS 包絡），可直接逐塊處理不產生爆音；純靜音不放大。"""
-    TARGET_RMS = 0.08
-    MAX_GAIN = 8.0
-    MIN_GAIN = 0.5
-    SILENCE_RMS = 0.002
+    """串流音訊前處理：有狀態 100Hz 高通濾波（削低頻 BGM 轟鳴，保留濾波器延遲線不產生爆音）。
+
+    刻意不做動態 AGC：會把輕聲母音的起音壓平或削波而誤辨，無人聲時還會放大背景音樂送進辨識模型。
+    """
 
     def __init__(self, sample_rate: int = SAMPLE_RATE, highpass_hz: float = 100.0):
         from scipy.signal import butter, sosfilt, sosfilt_zi
         self._sos = butter(4, highpass_hz, btype="highpass", fs=sample_rate, output="sos")
         self._sosfilt = sosfilt
         self._zi = sosfilt_zi(self._sos).astype(np.float32) * 0.0
-        self._env = 0.05
-        self._sr = sample_rate
 
     def process(self, chunk: np.ndarray) -> np.ndarray:
         if len(chunk) == 0:
             return chunk
         hp, self._zi = self._sosfilt(self._sos, chunk.astype(np.float32, copy=False), zi=self._zi)
-        hp = hp.astype(np.float32, copy=False)
-        rms = float(np.sqrt(np.mean(hp * hp)))
-        # 平滑更新包絡（按塊長換算時間常數，約 0.3s 反應）
-        alpha = min(1.0, len(hp) / (self._sr * 0.3))
-        self._env = alpha * rms + (1.0 - alpha) * self._env
-        if self._env < self.SILENCE_RMS:
-            return hp
-        gain = min(self.MAX_GAIN, max(self.MIN_GAIN, self.TARGET_RMS / max(self._env, 0.005)))
-        return np.tanh(hp * gain).astype(np.float32) * 0.95
+        return hp.astype(np.float32, copy=False)
 
 
 def _sck_content():
@@ -107,7 +95,12 @@ class SystemAudio:
                     if kind != S.SCStreamOutputTypeAudio:
                         return
                     block = C.CMSampleBufferGetDataBuffer(sbuf)
-                    _, data = C.CMBlockBufferCopyDataBytes(block, 0, C.CMBlockBufferGetDataLength(block), None)
+                    if block is None:
+                        return
+                    length = C.CMBlockBufferGetDataLength(block)
+                    if length <= 0:
+                        return
+                    _, data = C.CMBlockBufferCopyDataBytes(block, 0, length, None)
                     self.on_chunk(np.frombuffer(bytes(data), np.float32).copy())
             _sck_output_class = _Output
 
@@ -189,24 +182,38 @@ class VadTracker:
         self.residual = np.array([], dtype=np.float32)
         self.speech = 0.0   # 最近一次的 EMA
         self.peak = 0.0     # 上次切段以來的最高 EMA，由 Segmenter 歸零
+        self._lock = threading.Lock()
 
     def update(self, chunk_48k: np.ndarray):
         import torch
         chunk_16k = resample_poly(chunk_48k, up=1, down=3).astype(np.float32)
         combined = np.concatenate([self.residual, chunk_16k])
         idx = 0
-        ema_prob = self.speech
+        with self._lock:
+            ema_prob = self.speech
+            peak = self.peak
         while idx + VAD_CHUNK <= len(combined):
             seg = combined[idx:idx + VAD_CHUNK]
             tensor = torch.from_numpy(seg).unsqueeze(0)
             with torch.no_grad():
                 prob = _vad_model(tensor, VAD_SR).item()
             ema_prob = self.EMA_ALPHA * prob + (1 - self.EMA_ALPHA) * ema_prob
-            if ema_prob > self.peak:
-                self.peak = ema_prob
+            if ema_prob > peak:
+                peak = ema_prob
             idx += VAD_CHUNK
         self.residual = combined[idx:]
-        self.speech = ema_prob
+        with self._lock:
+            self.speech = ema_prob
+            if peak > self.peak:
+                self.peak = peak
+
+    def state(self) -> tuple[float, float]:
+        with self._lock:
+            return self.speech, self.peak
+
+    def reset_peak(self):
+        with self._lock:
+            self.peak = 0.0
 
 
 def vad_worker(vad_queue: queue.Queue, vad: VadTracker):
@@ -232,6 +239,20 @@ class Segmenter:
         with self._lock:
             return list(self.buffer)
 
+    def _recent_rms(self, n_samples: int) -> float:
+        """從 buffer 尾端取最近 n_samples 算 RMS，不必每次都串接整段音訊。"""
+        need = n_samples
+        sq = 0.0
+        count = 0
+        for b in reversed(self.buffer):
+            if need <= 0:
+                break
+            part = b[-need:] if len(b) > need else b
+            sq += float(np.dot(part, part))
+            count += len(part)
+            need -= len(part)
+        return float(np.sqrt(sq / count)) if count else 0.0
+
     def push(self, chunk: np.ndarray, vad: VadTracker | None) -> np.ndarray | None:
         """加入一塊音訊；該切且有語音時回傳整段，否則回傳 None"""
         with self._lock:
@@ -239,20 +260,27 @@ class Segmenter:
             total = sum(len(b) for b in self.buffer)
             if total < int(config.MIN_CHUNK_SECONDS * SAMPLE_RATE):
                 return None
-            all_audio = np.concatenate(self.buffer)
-            recent = all_audio[-int(SILENCE_WINDOW * SAMPLE_RATE):]
+            max_samples = int(config.MAX_CHUNK_SECONDS * SAMPLE_RATE)
             if vad is not None:
-                is_pause = vad.speech < VAD_SILENCE_THRESHOLD
-                has_speech = vad.peak >= VAD_SPEECH_THRESHOLD
-            else:
-                is_pause = np.sqrt(np.mean(recent ** 2)) < SILENCE_THRESHOLD
-                has_speech = np.sqrt(np.mean(all_audio ** 2)) >= SILENCE_THRESHOLD
-            if is_pause or total >= int(config.MAX_CHUNK_SECONDS * SAMPLE_RATE):
-                if vad is not None:
-                    vad.peak = 0.0
+                speech, peak = vad.state()
+                is_pause = speech < VAD_SILENCE_THRESHOLD
+                if not (is_pause or total >= max_samples):
+                    return None
+                has_speech = peak >= VAD_SPEECH_THRESHOLD
+                vad.reset_peak()
+                if not has_speech:
+                    self.buffer.clear()
+                    return None
+                all_audio = np.concatenate(self.buffer)
                 self.buffer.clear()
-                if has_speech:
-                    return all_audio
+                return all_audio
+            is_pause = self._recent_rms(int(SILENCE_WINDOW * SAMPLE_RATE)) < SILENCE_THRESHOLD
+            if not (is_pause or total >= max_samples):
+                return None
+            all_audio = np.concatenate(self.buffer)
+            self.buffer.clear()
+            if np.sqrt(np.mean(all_audio ** 2)) >= SILENCE_THRESHOLD:
+                return all_audio
             return None
 
 
@@ -286,7 +314,7 @@ def transcribe_final(audio_chunk: np.ndarray, whisper_prompt: str, prompt_phrase
                 print(f"[過濾·低信心] {source[:30]}")
             return ""
 
-    if not source:
+    if not source or is_hallucination(source):
         return ""
     source = deduplicate_repetition(source)
     if is_hallucination(source):
@@ -313,6 +341,28 @@ def check_live_key(api_key: str) -> str | None:
     return None
 
 
+def _push_audio(q: queue.Queue, chunk):
+    """音訊 callback 推送音訊；None 為結束訊號，佇列滿時騰出空間確保送達。"""
+    if chunk is None:
+        try:
+            q.put_nowait(None)
+            return
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+        return
+    try:
+        q.put_nowait(chunk)
+    except queue.Full:
+        pass
+
+
 class LiveTranscriber:
     """gemini-transcribe-live-1：音訊持續串流過去，伺服器回暫時結果與定稿，放進 events。
     官方 SDK 的 live.connect 對這個模型回 404，所以照文件直接連 WebSocket。"""
@@ -326,7 +376,7 @@ class LiveTranscriber:
         from websockets.sync.client import connect
         self.audio: queue.Queue = queue.Queue(maxsize=200)
         self.events: queue.Queue = queue.Queue()   # ("interim" | "final", 文字)；None＝連線結束
-        self._open = lambda: connect(self.URL + api_key, max_size=None)
+        self._open = lambda: connect(self.URL + api_key, max_size=None, open_timeout=10, close_timeout=5)
         cfg = {"languageCodes": [self.LANG[lang_code]]}
         if vocab:
             cfg["customVocabulary"] = vocab
@@ -343,7 +393,7 @@ class LiveTranscriber:
     def _connect(self):
         ws = self._open()
         ws.send(self._setup)
-        ws.recv()   # setupComplete
+        ws.recv(timeout=10)   # setupComplete
         threading.Thread(target=self._recv_loop, args=(ws,), daemon=True).start()
         return ws
 
@@ -358,7 +408,9 @@ class LiveTranscriber:
                 old.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
             except (ConnectionClosed, OSError):
                 pass
-        threading.Timer(5, old.close).start()   # 等不到定稿也要關
+        timer = threading.Timer(5, old.close)   # 等不到定稿也要關
+        timer.daemon = True
+        timer.start()
 
     def _reconnect(self):
         """意外斷線：開新連線接手，字幕只停一下；連不上就放棄並結束。"""
@@ -377,10 +429,7 @@ class LiveTranscriber:
 
     def push(self, chunk_48k):
         """音訊 callback 呼叫；None 表示音訊結束。滿了就丟，不能卡住音訊執行緒。"""
-        try:
-            self.audio.put_nowait(chunk_48k)
-        except queue.Full:
-            pass
+        _push_audio(self.audio, chunk_48k)
 
     def _send_loop(self):
         import base64
@@ -400,7 +449,7 @@ class LiveTranscriber:
                             "data": base64.b64encode(pending[0].tobytes()).decode(), "mimeType": "audio/pcm;rate=16000"}}}))
                         pending.popleft()
                     self._last_send = time.time()
-                except ConnectionClosed:
+                except (ConnectionClosed, OSError):
                     pass   # 斷線中：留著最近 3 秒，等 _recv_loop 重連換上新連線後先補送
         self._ended = True
         with self._lock:
@@ -494,19 +543,40 @@ class AppleSpeechTranscriber:
         locale = LiveTranscriber.LANG[lang_code]
         self.audio: queue.Queue = queue.Queue(maxsize=200)
         self.events: queue.Queue = queue.Queue()
+        self._stderr_lines: collections.deque = collections.deque(maxlen=50)
         bin_path = _ensure_apple_speech_bin()
         self.proc = subprocess.Popen(
             [bin_path, locale],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
         threading.Thread(target=self._send_loop, daemon=True).start()
         threading.Thread(target=self._recv_loop, daemon=True).start()
 
     def push(self, chunk_48k):
         """音訊 callback 呼叫；None 表示音訊結束。滿了就丟，不能卡住音訊執行緒。"""
+        _push_audio(self.audio, chunk_48k)
+
+    def close(self):
+        """結束 helper 子行程，避免卡在模型下載或收尾時殘留。"""
+        self.push(None)
         try:
-            self.audio.put_nowait(chunk_48k)
-        except queue.Full:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def _drain_stderr(self):
+        """持續讀掉 stderr，避免子行程輸出塞滿 64KB pipe buffer 造成死鎖。"""
+        try:
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._stderr_lines.append(line)
+        except OSError:
             pass
 
     def _send_loop(self):
@@ -536,8 +606,6 @@ class AppleSpeechTranscriber:
                     self.events.put(ev)
         finally:
             rc = self.proc.wait()
-            if rc != 0:
-                err = self.proc.stderr.read().decode("utf-8", errors="replace").strip()
-                if err:
-                    print(f"[Apple Speech] 結束碼 {rc}：{err}")
+            if rc != 0 and self._stderr_lines:
+                print(f"[Apple Speech] 結束碼 {rc}：{' | '.join(self._stderr_lines)}")
             self.events.put(None)

@@ -130,13 +130,23 @@ def _on_event(_call, event, _data):
     return 0
 
 
+_EventHandlerUPP = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+
 def _install_handler() -> bool:
     global _carbon
     _carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
     _carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
     _carbon.GetEventParameter.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                                           ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
-    handler = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(_on_event)
+    _carbon.GetEventParameter.restype = ctypes.c_int32
+    _carbon.InstallEventHandler.argtypes = [ctypes.c_void_p, _EventHandlerUPP, ctypes.c_size_t,
+                                            ctypes.POINTER(_EventTypeSpec), ctypes.c_void_p, ctypes.c_void_p]
+    _carbon.InstallEventHandler.restype = ctypes.c_int32
+    _carbon.RegisterEventHotKey.argtypes = [ctypes.c_uint32, ctypes.c_uint32, _HotKeyID,
+                                            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    _carbon.RegisterEventHotKey.restype = ctypes.c_int32
+    handler = _EventHandlerUPP(_on_event)
     spec = _EventTypeSpec(int.from_bytes(b"keyb", "big"), 5)     # kEventHotKeyPressed
     if _carbon.InstallEventHandler(ctypes.c_void_p(_carbon.GetApplicationEventTarget()), handler,
                                    1, ctypes.byref(spec), None, None) != 0:

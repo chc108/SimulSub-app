@@ -36,22 +36,33 @@ def _recent_log_pairs(src: str, tgt: str, limit: int = 100) -> list[tuple[str, s
     return pairs
 
 
-def _backend_for(llm: str, model: str):
+def _backend_for(llm: str, model: str, keys: dict[str, str] | None = None):
     """依設定視窗目前選的後端與模型建立翻譯後端，給整批分析用（逾時放寬）。"""
+    def _get(var: str) -> str:
+        if keys is not None and var in keys:
+            return keys[var]
+        return os.getenv(var, "")
+
     model = "" if model == OTHER_MODEL else model
     if llm == "anthropic":
-        if not os.getenv("ANTHROPIC_API_KEY"):
+        api_key = _get("ANTHROPIC_API_KEY")
+        if not api_key:
             raise RuntimeError(t("請先在「API key」分頁填好 Anthropic 的 key。"))
-        backend = AnthropicBackend(os.getenv("ANTHROPIC_API_KEY"), model or config.CLAUDE_MODEL)
+        backend = AnthropicBackend(api_key, model or config.CLAUDE_MODEL)
     elif llm == "gemini":
-        if not os.getenv("GEMINI_API_KEY"):
+        api_key = _get("GEMINI_API_KEY")
+        if not api_key:
             raise RuntimeError(t("請先在「API key」分頁填好 Gemini 的 key。"))
-        backend = GeminiBackend(os.getenv("GEMINI_API_KEY"), model)
+        backend = GeminiBackend(api_key, model)
     elif llm == "ollama":
         backend = OllamaBackend(model or _default_model("ollama"))
     else:
-        backend = OpenAICompatBackend(os.getenv("OPENAI_COMPAT_BASE_URL", ""),
-                                      os.getenv("OPENAI_COMPAT_API_KEY", ""), model)
+        base_url = _get("OPENAI_COMPAT_BASE_URL")
+        if not base_url:
+            raise RuntimeError(t("請先在「API key」分頁填好相容 API 的網址。"))
+        if not model:
+            raise RuntimeError(t("請先在「翻譯」分頁填好模型名稱。"))
+        backend = OpenAICompatBackend(base_url, _get("OPENAI_COMPAT_API_KEY"), model)
     backend.client = backend.client.with_options(timeout=60.0)    # 翻譯用的逾時是給單句的
     return backend
 
@@ -327,15 +338,19 @@ def _settings_window():
     def lang_name(side, code):
         return next(o["name"] for o in LANGUAGE_OPTIONS[side] if o["code"] == code)
 
-    def suggest_from_logs(data, llm, model, src, tgt):
+    def current_keys() -> dict[str, str]:
+        return {var: e.get().strip() for var, e in key_entries.items()}
+
+    def suggest_from_logs(data, llm, model, src, tgt, keys_map):
         """最近的字幕紀錄交給目前選的翻譯模型；沒有紀錄回 None。"""
         pairs = _recent_log_pairs(src, tgt)
         if not pairs:
             return None
-        return suggest_glossary(_backend_for(llm, model), pairs, data, lang_name("src", src), lang_name("tgt", tgt))
+        return suggest_glossary(_backend_for(llm, model, keys_map), pairs, data, lang_name("src", src), lang_name("tgt", tgt))
 
     def suggest_job(data):    # Tk 變數只在主執行緒讀
-        return functools.partial(suggest_from_logs, data, llm_var.get(), model_var.get(), src_var.get(), tgt_var.get())
+        return functools.partial(suggest_from_logs, data, llm_var.get(), model_var.get(),
+                                 src_var.get(), tgt_var.get(), current_keys())
 
     def open_glossary():
         name = gloss_var.get()
@@ -381,13 +396,14 @@ def _settings_window():
         # Tk 變數只在主執行緒讀；呼叫模型在背景跑，不卡住設定視窗
         path, src, tgt = path_of(gloss_var.get()), src_var.get(), tgt_var.get()
         llm, model, context = llm_var.get(), model_var.get(), entries["last_context"].get().strip()
+        keys_map = current_keys()
         data = load_glossary_data(path)
         box = {}
 
         def work():
             try:
                 pairs = _recent_log_pairs(src, tgt)
-                box["result"] = review_session_logs(_backend_for(llm, model), pairs, data, context,
+                box["result"] = review_session_logs(_backend_for(llm, model, keys_map), pairs, data, context,
                                                     lang_name("src", src), lang_name("tgt", tgt)) if pairs else None
             except Exception as e:
                 box["error"] = e
@@ -396,6 +412,8 @@ def _settings_window():
         threading.Thread(target=work, daemon=True).start()
 
         def done():
+            if not root.winfo_exists():
+                return
             if not box:
                 root.after(200, done)
                 return
@@ -497,11 +515,12 @@ def _settings_window():
             return
         # Tk 變數只在主執行緒讀；呼叫模型在背景跑，不卡住設定視窗
         llm, model, src, tgt = llm_var.get(), model_var.get(), src_var.get(), tgt_var.get()
+        keys_map = current_keys()
         box = {}
 
         def work():
             try:
-                box["result"] = suggest_scene_fields(_backend_for(llm, model), title,
+                box["result"] = suggest_scene_fields(_backend_for(llm, model, keys_map), title,
                                                      lang_name("src", src), lang_name("tgt", tgt))
             except Exception as e:
                 box["error"] = e
@@ -510,6 +529,8 @@ def _settings_window():
         threading.Thread(target=work, daemon=True).start()
 
         def done():
+            if not root.winfo_exists():
+                return
             if not box:
                 root.after(200, done)
                 return

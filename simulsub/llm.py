@@ -135,7 +135,8 @@ class OllamaBackend(LLMBackend):
             kwargs["reasoning_effort"] = "none"    # Qwen 預設會先思考，字幕等不起
         r = self.client.chat.completions.create(**kwargs)
         u = r.usage
-        return (r.choices[0].message.content or "").strip(), u.prompt_tokens, u.completion_tokens
+        text = (r.choices[0].message.content or "").strip() if r.choices else ""
+        return text, getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0
 
 
 class OpenAICompatBackend(LLMBackend):
@@ -172,10 +173,20 @@ class OpenAICompatBackend(LLMBackend):
             except BadRequestError as e:
                 msg = str(e).lower()
                 with self._lock:
-                    if "'max_tokens'" in msg and self.limit_param == "max_tokens":
-                        self.limit_param = "max_completion_tokens"
-                    elif "reasoning" in msg and self.reasoning[0] == reasoning and len(self.reasoning) > 1:
-                        self.reasoning.pop(0)
+                    if "'max_tokens'" in msg:
+                        if self.limit_param == "max_tokens":
+                            self.limit_param = "max_completion_tokens"
+                        elif limit_param == "max_tokens":
+                            continue    # 另一條執行緒已切換參數，改用新參數重試
+                        else:
+                            raise
+                    elif "reasoning" in msg:
+                        if self.reasoning[0] == reasoning and len(self.reasoning) > 1:
+                            self.reasoning.pop(0)
+                        elif self.reasoning[0] != reasoning:
+                            continue    # 另一條執行緒已退階，改用新設定重試
+                        else:
+                            raise
                     else:
                         raise
         u = r.usage
@@ -351,7 +362,10 @@ CHAT_PROMPT = (
 
 def translate_chat_text(backend: LLMBackend, text: str, context: str = "") -> str:
     """text 一行一則「名稱\t留言」：名稱不送給模型，留言加上編號送出，翻完依編號接回名稱，省輸出 token。"""
-    names, msgs = zip(*(line.split("\t", 1) if "\t" in line else ("", line) for line in text.splitlines()))
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    names, msgs = zip(*(line.split("\t", 1) if "\t" in line else ("", line) for line in lines))
     numbered = "\n".join(f"{i}. {m}" for i, m in enumerate(msgs, 1))
     prompt = build_bg_note(context, config._auto_context) + CHAT_PROMPT.format(tgt=config.tgt_lang["name"])
     out, in_tokens, out_tokens = backend.chat(prompt, [{"role": "user", "content": "翻譯：\n" + apply_glossary(numbered)}])
@@ -536,10 +550,11 @@ def auto_context_worker(backend, stop_event):
         # 不按長度排序：長的譯名是全名，而全名是 Whisper 不會寫出來的形式，
         # 照長度取前 60 等於系統性地優先餵給模型不會出現的名字，短的真名反而被擠掉
         vocab = "、".join(sorted(set(GLOSSARY.values()))[:60])
+        tgt = config.tgt_lang["name"]
         system = (
             "你在維護即時字幕系統的「內容背景」欄位，它會被放進翻譯 prompt 當上下文。\n"
             "讀這段字幕，寫出現在在聊什麼。\n"
-            f"1. 只寫一句、{config.AUTO_CONTEXT_MAXLEN}字以內、繁體中文。\n"
+            f"1. 只寫一句、{config.AUTO_CONTEXT_MAXLEN}字以內、用{tgt}寫。\n"
             "2. 專有名詞只能用「可用詞彙」裡的。不在清單裡的人名、作品名一律不要寫。\n"
             "3. 原文是語音辨識結果、含錯誤，不要照抄明顯錯誤的詞。\n"
             "4. 直接輸出那一句，不要前綴、不要說明、不要引號。"

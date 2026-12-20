@@ -54,8 +54,11 @@ def discard(new_app: str):
 
 
 def _designated_requirement(path: str) -> str:
-    out = subprocess.run(["codesign", "-d", "-r-", path], capture_output=True, text=True).stdout
-    return next(line.split("=>", 1)[1].strip() for line in out.splitlines() if line.startswith("designated =>"))
+    res = subprocess.run(["codesign", "-d", "-r-", path], capture_output=True, text=True, check=True)
+    req = next((line.split("=>", 1)[1].strip() for line in res.stdout.splitlines() if line.startswith("designated =>")), "")
+    if not req:
+        raise RuntimeError(f"無法讀取簽名規則：{path}")
+    return req
 
 
 def verify(new_app: str, current: str):
@@ -76,5 +79,6 @@ def install_and_relaunch(new_app: str, current: str):
     except Exception:
         shutil.move(trashed.path(), current)      # 放不進去就把舊版搬回來
         raise
+    shutil.rmtree(os.path.dirname(new_app), ignore_errors=True)
     # 先開新版再結束：留到程式結束後才開的子程序，可能會跟著 app 被系統收掉
     subprocess.run(["open", "-n", current], check=True)

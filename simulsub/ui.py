@@ -28,6 +28,15 @@ def _drain_last(q: queue.Queue):
             return item
 
 
+_GEO_RE = re.compile(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$")
+
+
+def _parse_geometry(geo: str) -> tuple[int, int, int, int] | None:
+    """解析 Tk geometry 字串（含多螢幕負座標如 '900x130+-400+200'）。"""
+    m = _GEO_RE.match(geo)
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
 class RoundLabel(tk.Canvas):
     """圓角底色的文字標籤，用法跟 tk.Label 一樣（text、fg、bg、font、wraplength）。
 
@@ -216,6 +225,8 @@ class SubtitleWindow:
         self._hold_until = 0.0
         self._fade_job = None
         self._prev_job = None
+        self._quit_requested = False
+        self._on_close = None
         self.root.update_idletasks()
         self._float_above_fullscreen()
         self.locked = cfg.get("subtitle_locked", False)
@@ -542,7 +553,8 @@ class SubtitleWindow:
                 self._chat_results.put(("ok", out))
             except Exception as e:
                 self._chat_results.put(("error", t("翻譯失敗：{e}").format(e=e)))
-            busy.clear()
+            finally:
+                busy.clear()
 
         def watch():
             from .screen import capture_region
@@ -553,11 +565,14 @@ class SubtitleWindow:
                 try:
                     rows = chat_messages(capture_region(rect, src))
                     if new_chat_lines(prev, rows):     # 有變化時畫面可能還在重繪，等一下再拍一次
-                        stop.wait(0.2)
+                        if stop.wait(0.2):
+                            break
                         rows = chat_messages(capture_region(rect, src))
                 except Exception as e:     # 拍照或辨識出錯通常每次都會錯，顯示一次就停
                     self._chat_results.put(("error", t("翻譯失敗：{e}").format(e=e)))
                     return
+                if stop.is_set():
+                    break
                 pending = (pending + new_chat_lines(prev, rows))[-30:]
                 prev = rows
                 if pending and not busy.is_set():
@@ -606,6 +621,7 @@ class SubtitleWindow:
             self._chat["stop"].set()
             self._chat["win"].destroy()
             self._chat = None
+            _drain_last(self._chat_results)
 
     def _toggle_lock(self):
         self.locked = not self.locked
@@ -800,6 +816,9 @@ class SubtitleWindow:
         self.root.geometry(f"{self.root.winfo_width()}x{h}+{self.root.winfo_x()}+{y}")
 
     def _poll(self):
+        if self._quit_requested and self._on_close is not None:
+            self._on_close()
+            return
         now = time.time()
         msg = _drain_last(status_queue)
         if msg is not None:
@@ -892,19 +911,16 @@ class SubtitleWindow:
         self._wake_job = self.root.after(self.WAKE_MS // self.WAKE_STEPS, step, 1)
 
     def _save_window_state(self):
-        geo = self.root.geometry()  # "WxH+X+Y"
-        try:
-            size, pos = geo.split("+", 1)
-            w, h = size.split("x")
-            x, y = pos.split("+")
-            # 存基準值而非當下值：當下可能正因為折行而長高、位置也跟著上移
-            save_config({
-                "width": int(w), "height": self.base_h,
-                "x": int(x), "y": self.base_y,
-                "jp_size": self.jp_size, "zh_size": self.zh_size,
-            })
-        except Exception:
-            pass
+        parsed = _parse_geometry(self.root.geometry())
+        if parsed is None:
+            return
+        w, _h, x, _y = parsed
+        # 存基準值而非當下值：當下可能正因為折行而長高、位置也跟著上移
+        save_config({
+            "width": w, "height": self.base_h,
+            "x": x, "y": self.base_y,
+            "jp_size": self.jp_size, "zh_size": self.zh_size,
+        })
 
     def run(self) -> bool:
         """回傳 True 表示使用者選了「設定…」，要重新打開設定視窗。"""
@@ -913,6 +929,8 @@ class SubtitleWindow:
         def on_close():
             self._save_window_state()
             self.root.quit()
+
+        self._on_close = on_close
 
         def on_settings():
             reopen[0] = True
@@ -923,7 +941,10 @@ class SubtitleWindow:
         menu.add_command(label=t("結束 SimulSub"), command=on_close)
         for seq in ("<Button-2>", "<Control-Button-1>"):
             self.root.bind(seq, lambda e: menu.tk_popup(e.x_root, e.y_root))
-        signal.signal(signal.SIGINT, lambda *_: on_close())
+        # signal handler 裡不能直接呼叫 Tcl/Tk，設旗標交由主迴圈 _poll 安全關閉
+        def on_sigint(*_):
+            self._quit_requested = True
+        signal.signal(signal.SIGINT, on_sigint)
         def show_transcripts():     # 這場已經有紀錄就在 Finder 裡選起來，不然開資料夾
             if os.path.exists(config.transcript_file):
                 subprocess.Popen(["open", "-R", config.transcript_file])

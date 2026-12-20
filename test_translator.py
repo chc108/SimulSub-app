@@ -1349,29 +1349,30 @@ class TestAudioPreprocessor:
         from simulsub.asr import AudioPreprocessor
         pp = AudioPreprocessor(48000)
         assert len(pp.process(np.zeros(0, dtype=np.float32))) == 0
-        # 連續靜音：包絡掉到 SILENCE_RMS 以下後不會被放大
+        # 連續極小訊號不會被放大
         tiny = np.full(4800, 1e-4, dtype=np.float32)
         for _ in range(15):
             out = pp.process(tiny)
-        assert np.max(np.abs(out)) < 0.002
+        assert np.max(np.abs(out)) < 0.0005
 
-    def test_highpass_and_agc_boosts_quiet_speech(self):
+    def test_highpass_attenuates_low_freq_and_preserves_speech_dynamics(self):
         import numpy as np
         from simulsub.asr import AudioPreprocessor
         pp = AudioPreprocessor(48000)
         t = np.arange(4800, dtype=np.float32) / 48000.0
-        # 50Hz 低頻（應被高通削弱）
+        # 50Hz 低頻（應被高通明顯削弱）
         low = (0.05 * np.sin(2 * np.pi * 50 * t)).astype(np.float32)
         for _ in range(5):
             low_out = pp.process(low)
-        assert np.sqrt(np.mean(low_out ** 2)) < 0.02
-        # 1kHz 小音量語音（應被 AGC 放大且不爆音）
+        assert np.sqrt(np.mean(low_out ** 2)) < 0.01
+        # 1kHz 輕聲語音：應原樣保留音量與動態（不被 AGC 扭曲）
         pp2 = AudioPreprocessor(48000)
         speech = (0.015 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
-        for _ in range(8):
+        in_rms = float(np.sqrt(np.mean(speech ** 2)))
+        for _ in range(5):
             sp_out = pp2.process(speech)
-        assert np.sqrt(np.mean(sp_out ** 2)) > 0.04
-        assert np.max(np.abs(sp_out)) <= 0.95
+        out_rms = float(np.sqrt(np.mean(sp_out ** 2)))
+        assert abs(out_rms - in_rms) / in_rms < 0.05
 
 
 class TestGlossaryKeepHint:
@@ -1396,7 +1397,7 @@ class TestGlossaryKeepHint:
         assert seen["user"] == "翻譯（保留「小櫻」）：小櫻、こんにちは。"
         assert out == "小櫻，你好。"
 
-        out2 = llm.translate(DummyBackend(), "こんにちは")
+        llm.translate(DummyBackend(), "こんにちは")
         assert seen["user"] == "翻譯：こんにちは"
 
 
@@ -1412,3 +1413,255 @@ class TestScreenMergeRows:
         ]
         assert _merge_rows(items) == ["Left Right", "HP 120"]
         assert _merge_rows([]) == []
+
+
+class TestRepetitionLoopFilter:
+    def test_pure_repetition_loop_is_hallucination_without_overblocking(self):
+        assert textproc.is_hallucination("うん。" * 16)
+        assert textproc.is_hallucination("おい。" * 15)
+        assert not textproc.is_hallucination("やば、やば、やば、やば、やば。")
+        assert not textproc.is_hallucination("バリバリバリバリバリバリ。")
+
+    def test_deduplicate_repetition_non_greedy_on_long_loops(self):
+        assert textproc.deduplicate_repetition("うん。" * 16) == "うん。"
+        assert textproc.deduplicate_repetition("今、" * 16 + "照らしてる。") == "今、照らしてる。"
+
+    def test_live_worker_drops_repetition_loops_and_deduplicates(self, monkeypatch):
+        import queue as q
+        from types import SimpleNamespace
+        from simulsub import app
+
+        sent = []
+        monkeypatch.setattr(app, "make_emitter", lambda *a, **kw: lambda src, merged=False: sent.append(src))
+        monkeypatch.setattr(app, "show_partial", lambda *a, **kw: None)
+        monkeypatch.setattr(app, "take_speech_start", lambda: 0.0)
+        monkeypatch.setattr(config, "MERGE_WAIT_SECONDS", 0.0)
+
+        events = q.Queue()
+        for ev in [
+            ("final", "うん。" * 16),
+            ("final", "おい。" * 15),
+            ("final", "今、" * 16 + "照らしてる。"),
+            ("final", "やっぱさすがにありますよね。"),
+            None,
+        ]:
+            events.put(ev)
+        app.live_worker(SimpleNamespace(events=events), object())
+        assert sent == ["今、照らしてる。", "やっぱさすがにありますよね。"]
+
+
+class TestReviewFixes:
+    """全面 review 修復項目的回歸測試。"""
+
+    def test_parse_geometry_handles_negative_coordinates(self):
+        from simulsub.ui import _parse_geometry
+        assert _parse_geometry("900x130+100+200") == (900, 130, 100, 200)
+        assert _parse_geometry("900x130+-400+200") == (900, 130, -400, 200)
+        assert _parse_geometry("900x130+100+-50") == (900, 130, 100, -50)
+        assert _parse_geometry("900x130+-400+-50") == (900, 130, -400, -50)
+        assert _parse_geometry("invalid") is None
+
+    def test_backend_for_uses_unsaved_keys_and_validates_openai(self, monkeypatch):
+        from simulsub.ui_settings import _backend_for
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_COMPAT_BASE_URL", raising=False)
+
+        b = _backend_for("gemini", "", keys={"GEMINI_API_KEY": "fresh-key"})
+        assert b.name == "gemini"
+
+        with pytest.raises(RuntimeError, match="網址"):
+            _backend_for("openai", "gpt-5", keys={"OPENAI_COMPAT_BASE_URL": ""})
+        with pytest.raises(RuntimeError, match="模型"):
+            _backend_for("openai", "", keys={"OPENAI_COMPAT_BASE_URL": "https://example.com/v1"})
+
+    def test_openai_compat_concurrent_fallback_does_not_raise(self):
+        import threading
+        import httpx
+        from types import SimpleNamespace
+        from openai import BadRequestError
+        from simulsub.llm import OpenAICompatBackend
+
+        b = OpenAICompatBackend("http://localhost/v1", "k", "m")
+        barrier = threading.Barrier(2)
+
+        def fake_create(**kw):
+            if kw.get("reasoning_effort") == "none":
+                barrier.wait(timeout=2)
+                req = httpx.Request("POST", "http://localhost/v1/chat/completions")
+                resp = httpx.Response(400, request=req)
+                raise BadRequestError("unsupported reasoning_effort", response=resp, body=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        b.client.chat.completions.create = fake_create
+        results, errors = [], []
+
+        def run():
+            try:
+                results.append(b.chat("sys", [{"role": "user", "content": "hi"}])[0])
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=run)
+        t2 = threading.Thread(target=run)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        assert not errors
+        assert results == ["OK", "OK"]
+        assert b.reasoning == ["minimal", None]
+
+    def test_ollama_backend_handles_empty_choices_and_none_usage(self):
+        from types import SimpleNamespace
+        from simulsub.llm import OllamaBackend
+
+        b = OllamaBackend("qwen3:8b")
+        b.client.chat.completions.create = lambda **kw: SimpleNamespace(choices=[], usage=None)
+        assert b.chat("sys", [{"role": "user", "content": "hi"}]) == ("", 0, 0)
+
+    def test_translate_chat_text_empty_returns_empty(self):
+        called = []
+        class Dummy:
+            def chat(self, *a, **kw):
+                called.append(1)
+                return "", 0, 0
+        assert llm.translate_chat_text(Dummy(), "") == ""
+        assert not called
+
+    def test_save_config_atomic_and_thread_safe(self, tmp_path, monkeypatch):
+        import threading
+        cfg_file = tmp_path / "config.json"
+        monkeypatch.setattr(config, "CONFIG_FILE", str(cfg_file))
+
+        def writer(i):
+            for j in range(10):
+                config.save_config({f"k{i}_{j}": j})
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        loaded = config.load_config()
+        assert len(loaded) == 40
+        assert not list(tmp_path.glob(".config_*.tmp"))
+
+    def test_segmenter_lazy_concat_with_vad_and_rms_fallback(self, monkeypatch):
+        import numpy as np
+        from simulsub import asr
+
+        monkeypatch.setattr(config, "MIN_CHUNK_SECONDS", 0.5)
+        monkeypatch.setattr(config, "MAX_CHUNK_SECONDS", 2.0)
+
+        seg = asr.Segmenter()
+        vad = asr.VadTracker()
+        vad.speech = 0.8
+        vad.peak = 0.9
+
+        concat_calls = 0
+        orig_concat = np.concatenate
+
+        def counting_concat(*a, **kw):
+            nonlocal concat_calls
+            concat_calls += 1
+            return orig_concat(*a, **kw)
+
+        monkeypatch.setattr(np, "concatenate", counting_concat)
+        chunk = np.full(12000, 0.05, dtype=np.float32)  # 0.25s
+        assert seg.push(chunk, vad) is None
+        assert seg.push(chunk, vad) is None  # 達到 0.5s 但仍在講話，不該呼叫 concatenate
+        assert concat_calls == 0
+
+        vad.speech = 0.1  # 停頓 → 切段
+        out = seg.push(chunk, vad)
+        assert out is not None and len(out) == 36000
+        assert concat_calls == 1
+        assert vad.state()[1] == 0.0
+
+        # 無語音停頓：清空但連 concatenate 都不用
+        vad.speech = 0.1
+        vad.peak = 0.1
+        seg.push(chunk, vad)
+        assert seg.push(chunk, vad) is None
+        assert concat_calls == 1
+
+    def test_push_audio_delivers_sentinel_when_queue_full(self):
+        import queue as q
+        from simulsub.asr import _push_audio
+
+        box = q.Queue(maxsize=2)
+        _push_audio(box, "a")
+        _push_audio(box, "b")
+        _push_audio(box, "c")   # 滿了應丟掉普通音訊
+        assert list(box.queue) == ["a", "b"]
+        _push_audio(box, None)  # 停止訊號必須擠進去
+        items = [box.get_nowait(), box.get_nowait()]
+        assert items[-1] is None
+
+    def test_live_send_loop_survives_oserror_and_replays_pending(self):
+        import queue as q
+        import threading
+        import numpy as np
+        from simulsub.asr import LiveTranscriber
+
+        lt = LiveTranscriber.__new__(LiveTranscriber)
+        lt.audio = q.Queue(maxsize=10)
+        lt._lock = threading.Lock()
+        lt._last_send = 0.0
+        lt._ended = False
+
+        sent = []
+        fail_once = [True]
+
+        class FakeWS:
+            def send(self, payload):
+                if fail_once[0]:
+                    fail_once[0] = False
+                    raise OSError("broken pipe")
+                sent.append(payload)
+
+        lt.ws = FakeWS()
+        th = threading.Thread(target=lt._send_loop, daemon=True)
+        th.start()
+        lt.push(np.zeros(4800, dtype=np.float32))
+        lt.push(np.zeros(4800, dtype=np.float32))
+        lt.push(None)
+        th.join(timeout=3)
+        assert not th.is_alive()
+        # 第一塊失敗後留著，第二塊時連同第一塊一起補送，加上結尾 audioStreamEnd 共 3 次
+        assert len(sent) == 3
+
+    def test_whisper_worker_flushes_pending_on_shutdown(self, monkeypatch):
+        import queue as q
+        import sys
+        from types import SimpleNamespace
+        import numpy as np
+        from simulsub import app
+
+        monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=lambda *a, **kw: {"text": ""}))
+        monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(try_to_load_from_cache=lambda *a, **kw: "/fake"))
+        sent = []
+        monkeypatch.setattr(app, "make_emitter", lambda *a, **kw: lambda src, merged=False: sent.append(src))
+        monkeypatch.setattr(app, "transcribe_final", lambda *a, **kw: "それはそうだけど")
+        monkeypatch.setattr(config, "MERGE_WAIT_SECONDS", 6.0)
+
+        aq = q.Queue()
+        aq.put(np.zeros(4800, dtype=np.float32))
+        aq.put(None)
+        app.worker(aq, object())
+        assert sent == ["それはそうだけど"]
+
+    def test_updater_designated_requirement_raises_runtime_error_when_missing(self, monkeypatch):
+        import subprocess
+        from simulsub import updater
+
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="executable=/tmp/a\n", stderr=""),
+        )
+        with pytest.raises(RuntimeError, match="簽名規則"):
+            updater._designated_requirement("/tmp/a.app")

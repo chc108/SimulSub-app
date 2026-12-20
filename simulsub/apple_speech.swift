@@ -74,6 +74,7 @@ struct AppleSpeechHelper {
             var lastFinalizeSample: Int64 = 0
             var silentBlocks = 0
             var hasSpeechSinceFinalize = false
+            var lastFinalizeTask: Task<Void, Never>?
 
             while true {
                 let chunk = FileHandle.standardInput.readData(ofLength: chunkBytes)
@@ -128,18 +129,21 @@ struct AppleSpeechHelper {
                     totalSamples += Int64(frameCount)
                 }
 
-                // 講過話後停頓 >= 0.4s（4 塊）或單句達 8s（128000 samples）時非同步切段定稿
+                // 講過話後停頓 >= 0.4s（4 塊）或單句達 8s（128000 samples）時依序切段定稿
                 let elapsedSamples = totalSamples - lastFinalizeSample
                 if hasSpeechSinceFinalize && (silentBlocks >= 4 || elapsedSamples >= 128000) {
                     let through = CMTime(value: max(0, totalSamples - 1600), timescale: 16000)
                     lastFinalizeSample = totalSamples
                     hasSpeechSinceFinalize = false
                     silentBlocks = 0
-                    Task {
+                    let prev = lastFinalizeTask
+                    lastFinalizeTask = Task {
+                        await prev?.value
                         try? await analyzer.finalize(through: through)
                     }
                 }
             }
+            await lastFinalizeTask?.value
             inputBuilder.finish()
         }
 

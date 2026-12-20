@@ -128,8 +128,13 @@ HALLUCINATION_PHRASES = {
     "エンディング",
 }
 
+# 單一短詞連續重複 ≥7 次且佔滿整句（Live 在背景音樂下常吐出「うん。×16」「おい。×16」）
+_REPETITION_LOOP = re.compile(r'\s*(.{1,6}?)\1{6,}[。．.、,，!！?？\s]*')
+
+
 def is_hallucination(text: str) -> bool:
-    return text.strip().rstrip("。．.、,，!！?？ ") in HALLUCINATION_PHRASES
+    return (text.strip().rstrip("。．.、,，!！?？ ") in HALLUCINATION_PHRASES
+            or bool(_REPETITION_LOOP.fullmatch(text)))
 
 
 def split_prompt_phrases(prompt: str) -> list[str]:
@@ -183,7 +188,7 @@ def deduplicate_repetition(text: str) -> str:
     # 規則當成「兩字一組 ×3」壓成兩個字，剩下的長度就不到單字元規則的門檻，
     # 結果 6~10 個同字只會被壓成 2~4 個而不是 1 個。
     text = re.sub(r'(.)\1{4,}', r'\1', text)
-    text = re.sub(r'(.{2,})\1{2,}', r'\1', text)
+    text = re.sub(r'(.{2,}?)\1{2,}', r'\1', text)
     return text.strip()
 
 

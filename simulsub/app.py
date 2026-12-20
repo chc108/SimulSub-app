@@ -293,6 +293,11 @@ def worker(audio_queue: queue.Queue, backend, context: str = "", whisper_prompt:
             continue
 
         if audio_chunk is None:
+            if pending is not None:     # 結束前還在等下一句的半句，照樣送出
+                try:
+                    emit(pending[0])
+                except Exception as e:
+                    config.notify(f"[錯誤] {e}", t("錯誤：{e}").format(e=e))
             break
         last_partial = ""
         last_confirmed = ""
@@ -360,10 +365,12 @@ def live_worker(live: LiveTranscriber, backend, context: str = "", tone: str = "
                 text, emitted_prefix = strip_emitted_prefix(text, emitted_prefix), ""
             else:
                 text, old_emitted = strip_emitted_prefix(text, old_emitted), ""
-            if not text or is_hallucination(text):
+            clean = "" if not text or is_hallucination(text) else deduplicate_repetition(text)
+            if not clean or is_hallucination(clean):
                 if pending is None:
                     take_speech_start()     # 被濾掉的雜音不能把開始時間留給下一句
                 continue
+            text = clean
             was_merged = pending is not None
             if was_merged:
                 text, pending = pending[0] + text, None
@@ -394,6 +401,7 @@ def live_worker(live: LiveTranscriber, backend, context: str = "", tone: str = "
         last_partial, last_confirmed = text, confirmed
         # 多人連續講話時 Live 可能二三十秒都不給定稿：句尾後面已經接著下一句，就先把說完的送翻
         head, emitted_prefix = pop_completed_prefix(confirmed, emitted_prefix)
+        head = "" if not head or is_hallucination(head) else deduplicate_repetition(head)
         if head and not is_hallucination(head):
             was_merged = pending is not None
             if was_merged:
@@ -408,11 +416,13 @@ def live_worker(live: LiveTranscriber, backend, context: str = "", tone: str = "
         if _emitted_cut(confirmed, emitted_prefix) is None:
             continue    # 已送前段被 Live 改寫得認不出來：不更新部分字幕、不送部分翻譯，等定稿
         rest = strip_emitted_prefix(confirmed, emitted_prefix)
-        held = pending[0] if pending is not None else ""
-        show_partial(held + rest, text[len(confirmed):])
-        if partial_mailbox is not None and should_retranslate(rest, last_translated):
-            last_translated = rest
-            partial_mailbox.put(held + rest)
+        if not is_hallucination(rest):
+            rest_disp = deduplicate_repetition(rest)
+            held = pending[0] if pending is not None else ""
+            show_partial(held + rest_disp, text[len(confirmed):])
+            if partial_mailbox is not None and should_retranslate(rest_disp, last_translated):
+                last_translated = rest_disp
+                partial_mailbox.put(held + rest_disp)
 
 
 _REOPEN = 75    # 子程式要求重開設定視窗時的結束碼
@@ -427,7 +437,8 @@ def main():
             code = subprocess.call([sys.executable] + sys.argv, env={**os.environ, "SIMULSUB_CHILD": "1"})
             if code != _REOPEN:
                 sys.exit(code)
-    config.log_file = os.path.join(ROOT, f"log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+    session_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    config.log_file = os.path.join(ROOT, f"log_{session_ts}.txt")
 
     # 清理舊 log，只保留最新 10 個
     log_dir = os.path.dirname(config.log_file) or "."
@@ -442,12 +453,18 @@ def main():
     replaying = os.path.abspath(load_config().get("replay_audio", ""))
     for old in sorted(glob.glob(os.path.join(log_dir, f"rec_{digits}.wav")))[:-10]:
         if os.path.abspath(old) != replaying:
-            os.remove(old)
+            try:
+                os.remove(old)
+            except OSError:
+                pass
     # 字幕紀錄只留 14 天；只比對程式自己取的檔名，不動使用者放進去的其他檔案
     for old in glob.glob(os.path.join(config.TRANSCRIPT_DIR, "????-??-?? ??????.txt")) + \
             glob.glob(os.path.join(config.TRANSCRIPT_DIR, "????-??-?? ??????.srt")):
-        if time.time() - os.path.getmtime(old) > 14 * 86400:
-            os.remove(old)
+        try:
+            if time.time() - os.path.getmtime(old) > 14 * 86400:
+                os.remove(old)
+        except OSError:
+            pass
 
     startup = _startup_dialog()
     if startup is None:
@@ -481,7 +498,7 @@ def main():
     print(f"翻譯後端：{backend.name}（{backend.model}）")
 
     # 錄音／重播：同一段音訊可以換模型、換 prompt 重跑完整流程，比離線抽句更接近實際觀看
-    record_path = config.log_file.replace("log_", "rec_").replace(".txt", ".wav") if _cfg.get("record_audio") else ""
+    record_path = os.path.join(ROOT, f"rec_{session_ts}.wav") if _cfg.get("record_audio") else ""
     replay_path = _cfg.get("replay_audio", "")
     if not replay_path:     # 重播是測試，不留字幕紀錄
         now = datetime.now()
@@ -662,6 +679,8 @@ def main():
         pass
     finally:
         stop_event.set()
+        if live is not None and hasattr(live, "close"):
+            live.close()
         if record_path:
             rec_queue.put(None)
             rec_thread.join(timeout=5)   # wav 檔頭在關檔時才寫入長度，沒等到檔案會壞

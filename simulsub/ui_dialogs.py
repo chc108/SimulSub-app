@@ -126,7 +126,8 @@ def _newer_release() -> tuple[str, str, str] | None:
     import urllib.request
     try:
         url = f"https://api.github.com/repos/{config.UPDATE_REPO}/releases/latest"
-        with urllib.request.urlopen(url, timeout=3) as r:
+        req = urllib.request.Request(url, headers={"User-Agent": f"SimulSub/{config.VERSION}"})
+        with urllib.request.urlopen(req, timeout=3) as r:
             data = json.load(r)
         latest = data["tag_name"].lstrip("v")
         if tuple(map(int, latest.split("."))) > tuple(map(int, config.VERSION.split("."))):
@@ -580,10 +581,10 @@ def _glossary_editor(parent, path: str, title: str, on_rename=None, on_delete=No
         threading.Thread(target=work, daemon=True).start()
 
         def done():
+            if not win.winfo_exists():
+                return
             if not box:
                 win.after(200, done)
-                return
-            if not win.winfo_exists():
                 return
             suggest_btn.state(["!disabled"])
             suggest_btn.configure(text=t("從紀錄建議…"))
